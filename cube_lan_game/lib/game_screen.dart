@@ -6,6 +6,7 @@ import 'cube3d.dart';
 import 'fx.dart';
 import 'game_logic.dart';
 import 'models.dart';
+import 'podium.dart';
 
 class GameScreen extends StatefulWidget {
   final MatchController match;
@@ -26,21 +27,21 @@ class _GameScreenState extends State<GameScreen> {
     m.addListener(_onMatch);
     m.begin();
     _clock = Timer.periodic(const Duration(milliseconds: 200), (_) {
-      if (mounted && m.phase == Phase.playing) setState(() {});
+      if (mounted && m.phase == Phase.playing && m.isSolo) setState(() {});
     });
   }
 
   void _onMatch() {
     if (!mounted) return;
     setState(() {});
-    if (m.opponentLeft && !_leftDialog) {
+    if (m.connectionLost && !_leftDialog) {
       _leftDialog = true;
       showDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          title: const Text('Opponent left'),
-          content: const Text('The other player disconnected.'),
+          title: Text(m.isHost ? 'Everyone left' : 'Host disconnected'),
+          content: const Text('The match cannot continue.'),
           actions: [
             TextButton(
               onPressed: () {
@@ -77,27 +78,28 @@ class _GameScreenState extends State<GameScreen> {
     if (ok == true && mounted) Navigator.of(context).popUntil((r) => r.isFirst);
   }
 
-  String _fmt(Duration d) {
-    final s = d.inMilliseconds / 1000.0;
-    return '${s.toStringAsFixed(1)}s';
-  }
+  String _fmt(Duration d) => '${(d.inMilliseconds / 1000.0).toStringAsFixed(1)}s';
 
   @override
   Widget build(BuildContext context) {
     if (m.phase == Phase.matchOver) {
-      final solo = m.isSolo;
-      final winnerName = solo ? m.myName : (m.iWonMatch ? m.myName : m.oppName);
-      final winnerAvatar = solo ? m.myAvatar : (m.iWonMatch ? m.myAvatar : m.oppAvatar);
-      final sub = solo
-          ? 'Cube solved in ${_fmt(m.soloTime)}'
-          : 'Final score  ${m.myWins} - ${m.oppWins}';
-      return VictoryScreen(
-        winnerName: winnerName,
-        winnerAvatar: winnerAvatar,
-        iWon: solo || m.iWonMatch,
-        subtitle: sub,
-        onExit: () => Navigator.of(context).popUntil((r) => r.isFirst),
-      );
+      void exit() => Navigator.of(context).popUntil((r) => r.isFirst);
+      if (m.isSolo) {
+        return VictoryScreen(
+          winnerName: m.me.name,
+          winnerAvatar: m.me.avatar,
+          iWon: true,
+          subtitle: 'Cube solved in ${_fmt(m.soloTime)}',
+          onExit: exit,
+        );
+      }
+      final rk = m.ranking();
+      final entries = <PodiumEntry>[
+        for (int i = 0; i < rk.length; i++)
+          PodiumEntry(i + 1, rk[i].name, rk[i].avatar, rk[i].wins, m.speedOf(rk[i]), rk[i].left,
+              rk[i].id == m.myId),
+      ];
+      return PodiumScreen(entries: entries, onExit: exit);
     }
 
     final r = m.round;
@@ -179,66 +181,105 @@ class _GameScreenState extends State<GameScreen> {
   }
 
   Widget _scoreboard(RoundController r) {
+    final ps = m.players;
+    final twoCols = ps.length > 3;
+    final rows = <Widget>[];
+    if (twoCols) {
+      for (int i = 0; i < ps.length; i += 2) {
+        rows.add(Row(children: [
+          Expanded(child: _mini(ps[i], r.total)),
+          Expanded(child: i + 1 < ps.length ? _mini(ps[i + 1], r.total) : const SizedBox()),
+        ]));
+      }
+    } else {
+      for (final p in ps) {
+        rows.add(_mini(p, r.total));
+      }
+    }
     return Container(
-      margin: const EdgeInsets.fromLTRB(8, 6, 8, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      margin: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+      padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
       decoration: BoxDecoration(
         color: const Color(0xFF1A1D4A),
         borderRadius: BorderRadius.circular(14),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(child: _panel(m.myName, m.myAvatar, m.myWins, r.index, r.total, const Color(0xFF4CD964))),
-          SizedBox(
-            width: 54,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text('BO${m.bo}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                Text('R${m.roundNo}', style: const TextStyle(color: Colors.white60, fontSize: 12)),
-                InkWell(
-                  onTap: _confirmQuit,
-                  child: const Padding(
-                    padding: EdgeInsets.all(4),
-                    child: Icon(Icons.close, size: 18, color: Colors.white54),
-                  ),
+          Row(
+            children: [
+              InkWell(
+                onTap: _confirmQuit,
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.close, size: 18, color: Colors.white54),
                 ),
-              ],
-            ),
+              ),
+              Expanded(
+                child: Center(
+                  child: Text('BO${m.bo}  -  Round ${m.roundNo}',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                ),
+              ),
+              const SizedBox(width: 26),
+            ],
           ),
-          Expanded(child: _panel(m.oppName, m.oppAvatar, m.oppWins, m.oppProgress, r.total, const Color(0xFFFF6B6B))),
+          ...rows,
         ],
       ),
     );
   }
 
-  Widget _panel(String name, Avatar av, int wins, int prog, int total, Color col) {
-    return Row(
-      children: [
-        AvatarView(avatar: av, width: 42, bust: true),
-        const SizedBox(width: 6),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              Text('Wins: $wins', style: const TextStyle(fontSize: 11, color: Colors.white70)),
-              const SizedBox(height: 2),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: total == 0 ? 0 : prog / total,
-                  minHeight: 5,
-                  color: col,
-                  backgroundColor: const Color(0xFF2C3068),
-                ),
-              ),
-              Text('$prog/$total', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-            ],
-          ),
+  Widget _mini(PlayerInfo p, int total) {
+    final isMe = p.id == m.myId;
+    return Opacity(
+      opacity: p.left ? 0.4 : 1,
+      child: Container(
+        height: 30,
+        margin: const EdgeInsets.all(1.5),
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: isMe ? const Color(0xFF4CD964) : Colors.transparent),
         ),
-      ],
+        child: Row(
+          children: [
+            AvatarView(avatar: p.avatar, width: 26, bust: true),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(p.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                      ),
+                      Text('W${p.wins}',
+                          style: const TextStyle(fontSize: 10, color: Color(0xFFFFC107))),
+                    ],
+                  ),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: LinearProgressIndicator(
+                      value: total == 0 ? 0 : (p.progress / total).clamp(0.0, 1.0).toDouble(),
+                      minHeight: 4,
+                      color: isMe ? const Color(0xFF4CD964) : const Color(0xFFFF6B6B),
+                      backgroundColor: const Color(0xFF2C3068),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 4),
+            Text('${p.progress}/$total', style: const TextStyle(fontSize: 10)),
+          ],
+        ),
+      ),
     );
   }
 
@@ -310,7 +351,9 @@ class _GameScreenState extends State<GameScreen> {
   }
 
   Widget _roundOverlay() {
-    final won = m.lastRoundWon == true;
+    final winner = m.byId(m.roundWinnerId ?? -1);
+    final won = m.roundWinnerId == m.myId;
+    final title = won ? 'ROUND WON!' : '${winner?.name ?? 'Opponent'} WINS THE ROUND';
     return Positioned.fill(
       child: Stack(
         children: [
@@ -318,6 +361,7 @@ class _GameScreenState extends State<GameScreen> {
           if (won) const Positioned.fill(child: FireworksOverlay()),
           Center(
             child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 24),
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
               decoration: BoxDecoration(
                 color: const Color(0xDD14163F),
@@ -327,14 +371,17 @@ class _GameScreenState extends State<GameScreen> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(won ? 'ROUND WON!' : 'ROUND LOST',
+                  if (winner != null) AvatarView(avatar: winner.avatar, width: 70, bust: true),
+                  Text(title,
+                      textAlign: TextAlign.center,
                       style: TextStyle(
-                          fontSize: 30,
+                          fontSize: 26,
                           fontWeight: FontWeight.w900,
                           color: won ? const Color(0xFFFFC107) : Colors.white70)),
                   const SizedBox(height: 6),
-                  Text('${m.myName} ${m.myWins} - ${m.oppWins} ${m.oppName}',
-                      style: const TextStyle(fontSize: 18)),
+                  if (winner != null)
+                    Text('${winner.name}: ${winner.wins} round win${winner.wins == 1 ? '' : 's'}',
+                        style: const TextStyle(fontSize: 16)),
                 ],
               ),
             ),

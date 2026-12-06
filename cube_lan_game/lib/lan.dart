@@ -160,7 +160,7 @@ class HostServer {
   String ip = '';
   String code = '';
   String hostName = 'Host';
-  NetSession? session;
+  final List<NetSession> sessions = [];
   void Function(NetSession s)? onClient;
 
   Future<void> start(String name) async {
@@ -181,13 +181,13 @@ class HostServer {
   }
 
   void _onSocket(Socket s) {
-    final cur = session;
-    if (cur != null && !cur.closed) {
+    sessions.removeWhere((x) => x.closed);
+    if (sessions.length >= 9) {
       s.destroy();
       return;
     }
     final ns = NetSession(s);
-    session = ns;
+    sessions.add(ns);
     onClient?.call(ns);
   }
 
@@ -221,7 +221,11 @@ class HostServer {
 
   void dispose({bool closeSession = true}) {
     stopListening();
-    if (closeSession) session?.close();
+    if (closeSession) {
+      for (final x in sessions) {
+        x.close();
+      }
+    }
   }
 }
 

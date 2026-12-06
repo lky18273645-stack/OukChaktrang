@@ -10,7 +10,7 @@ import 'models.dart';
 class LetterGen {
   static const String pool = 'abcdefghijklmnopqrstuvwxyz';
 
-  /// Deterministic: same seed + count => same letters on both phones.
+  /// Deterministic: same seed + count => same letters on every phone.
   /// Never produces the same letter three times in a row.
   static List<String> generate(int seed, int count) {
     final r = Random(seed);
@@ -47,7 +47,6 @@ class RoundController extends ChangeNotifier {
 
   int get total => letters.length;
   int get row => index >= total ? (total - 1) ~/ rowSize : index ~/ rowSize;
-  int get rowCount => (total + rowSize - 1) ~/ rowSize;
 
   void start() {
     active = true;
@@ -90,57 +89,102 @@ class RoundController extends ChangeNotifier {
 
 enum Phase { waiting, countdown, playing, roundOver, matchOver }
 
+class PlayerInfo {
+  final int id;
+  String name;
+  Avatar avatar;
+  int wins = 0;
+  int progress = 0;
+  int letters = 0;
+  bool left = false;
+  PlayerInfo(this.id, this.name, this.avatar);
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'avatar': avatar.toJson()};
+
+  static PlayerInfo fromJson(dynamic j) {
+    final m = j as Map;
+    return PlayerInfo(m['id'] as int, (m['name'] ?? 'Player').toString(), Avatar.fromJson(m['avatar']));
+  }
+}
+
+/// Star network: the host (id 0) is connected to every guest (id 1..9) and
+/// acts as referee + relay. Guests only talk to the host (links = {0: session}).
 class MatchController extends ChangeNotifier {
-  final NetSession? net;
   final bool isHost;
+  final int myId;
   final int bo;
-  final String myName;
-  final Avatar myAvatar;
-  final String oppName;
-  final Avatar oppAvatar;
+  final Map<int, NetSession> links;
+  final List<PlayerInfo> players;
 
   Phase phase = Phase.waiting;
   RoundController? round;
-  int myWins = 0, oppWins = 0, roundNo = 0, oppProgress = 0, countdown = 3;
-  bool? lastRoundWon;
+  int roundNo = 0, countdown = 3, totalMs = 0;
+  int? roundWinnerId;
   bool matchOverFlag = false;
-  bool iWonMatch = false;
-  bool opponentLeft = false;
+  bool connectionLost = false;
   Duration soloTime = Duration.zero;
 
   bool _disposed = false;
   Timer? _cd;
   Timer? _next;
+  final Stopwatch _roundSw = Stopwatch();
   final Random _rnd = Random();
 
   MatchController({
-    this.net,
-    this.isHost = true,
-    this.bo = 1,
-    required this.myName,
-    required this.myAvatar,
-    this.oppName = '',
-    Avatar? oppAvatar,
-  }) : oppAvatar = oppAvatar ?? Avatar();
+    required this.isHost,
+    required this.myId,
+    required this.bo,
+    required this.links,
+    required this.players,
+  });
 
-  bool get isSolo => net == null;
+  bool get isSolo => players.length == 1 && links.isEmpty;
   int get need => (bo + 1) ~/ 2;
+
+  PlayerInfo? byId(int id) {
+    for (final p in players) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  PlayerInfo get me => byId(myId) ?? players.first;
+
+  double speedOf(PlayerInfo p) => totalMs <= 0 ? 0 : p.letters * 60000.0 / totalMs;
+
+  /// Most wins first, then faster typing speed.
+  List<PlayerInfo> ranking() {
+    final l = List<PlayerInfo>.from(players);
+    l.sort((a, b) {
+      final w = b.wins.compareTo(a.wins);
+      if (w != 0) return w;
+      final s = speedOf(b).compareTo(speedOf(a));
+      if (s != 0) return s;
+      return a.id.compareTo(b.id);
+    });
+    return l;
+  }
 
   @override
   void notifyListeners() {
     if (!_disposed) super.notifyListeners();
   }
 
+  void _broadcast(Map<String, dynamic> m, {int? except}) {
+    links.forEach((id, s) {
+      if (id != except) s.send(m);
+    });
+  }
+
   void begin() {
-    final n = net;
-    if (n != null) {
-      n.onClosed = _onClosed;
-      n.handler = _onMsg;
-    }
+    links.forEach((id, s) {
+      s.onClosed = () => _onLinkClosed(id);
+      s.handler = (m) => _onMsg(id, m);
+    });
     if (isSolo) {
       _startRound(1, _rnd.nextInt(1 << 30), 25 + _rnd.nextInt(26));
     } else if (isHost) {
-      _next = Timer(const Duration(milliseconds: 1600), _hostNewRound);
+      _next = Timer(const Duration(milliseconds: 1800), _hostNewRound);
     }
   }
 
@@ -148,7 +192,7 @@ class MatchController extends ChangeNotifier {
     final seed = _rnd.nextInt(1 << 30);
     final count = 25 + _rnd.nextInt(26);
     final no = roundNo + 1;
-    net?.send({'t': 'round', 'no': no, 'seed': seed, 'count': count});
+    _broadcast({'t': 'round', 'no': no, 'seed': seed, 'count': count});
     _startRound(no, seed, count);
   }
 
@@ -156,10 +200,12 @@ class MatchController extends ChangeNotifier {
     _cd?.cancel();
     _next?.cancel();
     roundNo = no;
-    oppProgress = 0;
-    lastRoundWon = null;
+    roundWinnerId = null;
+    for (final p in players) {
+      p.progress = 0;
+    }
     final r = RoundController(seed, count);
-    r.onProgress = (i) => net?.send({'t': 'prog', 'i': i, 'no': roundNo});
+    r.onProgress = _onMyProgress;
     r.onFinished = _onLocalFinish;
     r.addListener(notifyListeners);
     round = r;
@@ -173,6 +219,9 @@ class MatchController extends ChangeNotifier {
         t.cancel();
         phase = Phase.playing;
         AudioFx.I.play('go');
+        _roundSw
+          ..reset()
+          ..start();
         r.start();
       } else {
         AudioFx.I.play('count');
@@ -181,50 +230,65 @@ class MatchController extends ChangeNotifier {
     });
   }
 
+  void _onMyProgress(int i) {
+    me.progress = i;
+    if (isSolo) return;
+    if (isHost) {
+      _broadcast({'t': 'prog', 'id': myId, 'i': i, 'no': roundNo});
+    } else {
+      links[0]?.send({'t': 'prog', 'i': i, 'no': roundNo});
+    }
+  }
+
   void _onLocalFinish() {
     if (isSolo) {
       soloTime = round!.sw.elapsed;
-      myWins = 1;
-      iWonMatch = true;
+      me.wins = 1;
       phase = Phase.matchOver;
       notifyListeners();
       return;
     }
     if (isHost) {
-      _declare(true);
+      _declare(myId);
     } else {
-      net?.send({'t': 'finish', 'no': roundNo});
+      links[0]?.send({'t': 'finish', 'no': roundNo});
     }
     notifyListeners();
   }
 
-  // Host is the referee: first finish message processed wins the round.
-  void _declare(bool hostWon) {
+  // Host is the referee: the first finish processed wins the round.
+  void _declare(int winnerId) {
     if (phase != Phase.playing) return;
-    if (hostWon) {
-      myWins++;
-    } else {
-      oppWins++;
+    final ms = _roundSw.elapsedMilliseconds;
+    _roundSw.stop();
+    final w = byId(winnerId);
+    if (w == null) return;
+    w.progress = round!.total;
+    for (final p in players) {
+      p.letters += p.progress;
     }
-    final over = myWins >= need || oppWins >= need;
-    net?.send({
+    totalMs += ms;
+    w.wins++;
+    final over = w.wins >= need;
+    _broadcast({
       't': 'result',
       'no': roundNo,
-      'w': hostWon ? 'h' : 'g',
-      'hw': myWins,
-      'gw': oppWins,
+      'w': winnerId,
       'over': over,
+      'ms': totalMs,
+      'st': {
+        for (final p in players) '${p.id}': {'w': p.wins, 'l': p.letters, 'p': p.progress}
+      },
     });
-    _applyResult(hostWon, over);
+    _applyResult(winnerId, over);
   }
 
-  void _applyResult(bool iWon, bool over) {
+  void _applyResult(int winnerId, bool over) {
     round?.stop();
     phase = Phase.roundOver;
-    lastRoundWon = iWon;
+    roundWinnerId = winnerId;
     matchOverFlag = over;
-    if (over) iWonMatch = myWins > oppWins;
-    AudioFx.I.play(iWon ? 'roundwin' : 'roundlose');
+    AudioFx.I.play(winnerId == myId ? 'roundwin' : 'roundlose');
     notifyListeners();
     _next?.cancel();
     _next = Timer(const Duration(milliseconds: 4200), _afterRound);
@@ -239,37 +303,76 @@ class MatchController extends ChangeNotifier {
     }
   }
 
-  void _onMsg(Map<String, dynamic> m) {
+  void _onMsg(int fromId, Map<String, dynamic> m) {
     switch (m['t']) {
       case 'round':
-        if (!isHost) {
-          _startRound(m['no'] as int, m['seed'] as int, m['count'] as int);
-        }
+        if (!isHost) _startRound(m['no'] as int, m['seed'] as int, m['count'] as int);
         break;
       case 'prog':
-        if (m['no'] == roundNo) {
-          oppProgress = m['i'] as int;
-          notifyListeners();
+        if (m['no'] != roundNo) break;
+        if (isHost) {
+          final p = byId(fromId);
+          if (p != null) {
+            p.progress = m['i'] as int;
+            _broadcast({'t': 'prog', 'id': fromId, 'i': p.progress, 'no': roundNo}, except: fromId);
+            notifyListeners();
+          }
+        } else {
+          final id = m['id'] as int;
+          if (id != myId) {
+            final p = byId(id);
+            if (p != null) {
+              p.progress = m['i'] as int;
+              notifyListeners();
+            }
+          }
         }
         break;
       case 'finish':
-        if (isHost && m['no'] == roundNo) _declare(false);
+        if (isHost && m['no'] == roundNo) _declare(fromId);
         break;
       case 'result':
         if (!isHost && m['no'] == roundNo && phase != Phase.roundOver) {
-          myWins = m['gw'] as int;
-          oppWins = m['hw'] as int;
-          _applyResult(m['w'] == 'g', m['over'] == true);
+          totalMs = m['ms'] as int;
+          final st = m['st'] as Map;
+          st.forEach((k, v) {
+            final p = byId(int.parse(k.toString()));
+            if (p != null && v is Map) {
+              p.wins = v['w'] as int;
+              p.letters = v['l'] as int;
+              p.progress = v['p'] as int;
+            }
+          });
+          _applyResult(m['w'] as int, m['over'] == true);
+        }
+        break;
+      case 'left':
+        final p = byId(m['id'] as int);
+        if (p != null) {
+          p.left = true;
+          notifyListeners();
         }
         break;
     }
   }
 
-  void _onClosed() {
+  void _onLinkClosed(int id) {
     if (phase == Phase.matchOver) return;
-    opponentLeft = true;
-    _cd?.cancel();
-    _next?.cancel();
+    if (isHost) {
+      final p = byId(id);
+      if (p != null) p.left = true;
+      _broadcast({'t': 'left', 'id': id}, except: id);
+      final anyoneLeft = players.any((x) => x.id != myId && !x.left);
+      if (!anyoneLeft) {
+        connectionLost = true;
+        _cd?.cancel();
+        _next?.cancel();
+      }
+    } else {
+      connectionLost = true;
+      _cd?.cancel();
+      _next?.cancel();
+    }
     notifyListeners();
   }
 
@@ -278,7 +381,9 @@ class MatchController extends ChangeNotifier {
     _disposed = true;
     _cd?.cancel();
     _next?.cancel();
-    net?.close();
+    for (final s in links.values) {
+      s.close();
+    }
     super.dispose();
   }
 }

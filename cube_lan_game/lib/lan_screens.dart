@@ -19,7 +19,7 @@ class MultiplayerMenu extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             const Text(
-              'No internet needed.\nPhone 1 turns on Mobile Hotspot.\nPhone 2 joins that Wi-Fi.',
+              'No internet needed. Up to 10 players.\nPhone 1 turns on Mobile Hotspot.\nOthers join that Wi-Fi.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 16, color: Colors.white70),
             ),
@@ -52,6 +52,15 @@ class MultiplayerMenu extends StatelessWidget {
   }
 }
 
+class _Guest {
+  final NetSession s;
+  final int id;
+  String name = '';
+  Avatar avatar = Avatar();
+  bool hello = false;
+  _Guest(this.s, this.id);
+}
+
 class HostLobby extends StatefulWidget {
   const HostLobby({super.key});
   @override
@@ -60,9 +69,7 @@ class HostLobby extends StatefulWidget {
 
 class _HostLobbyState extends State<HostLobby> {
   final HostServer server = HostServer();
-  NetSession? guest;
-  String guestName = '';
-  Avatar guestAvatar = Avatar();
+  final List<_Guest> gs = [];
   int bo = 3;
   String? error;
   bool ready = false;
@@ -76,9 +83,15 @@ class _HostLobbyState extends State<HostLobby> {
 
   Future<void> _init() async {
     server.onClient = (s) {
-      guest = s;
-      s.onClosed = _guestLeft;
-      s.handler = _onMsg;
+      gs.removeWhere((g) => g.s.closed);
+      int id = 1;
+      while (gs.any((g) => g.id == id)) {
+        id++;
+      }
+      final g = _Guest(s, id);
+      gs.add(g);
+      s.onClosed = () => _left(g);
+      s.handler = (m) => _onMsg(g, m);
       if (mounted) setState(() {});
     };
     try {
@@ -91,49 +104,69 @@ class _HostLobbyState extends State<HostLobby> {
     }
   }
 
-  void _onMsg(Map<String, dynamic> m) {
+  List<Map<String, dynamic>> _rosterJson() => [
+        PlayerInfo(0, Settings.I.name, Settings.I.avatar).toJson(),
+        for (final g in gs)
+          if (g.hello && !g.s.closed) PlayerInfo(g.id, g.name, g.avatar).toJson(),
+      ];
+
+  void _broadcastRoster() {
+    final msg = {'t': 'roster', 'players': _rosterJson()};
+    for (final g in gs) {
+      if (g.hello && !g.s.closed) g.s.send(msg);
+    }
+  }
+
+  void _onMsg(_Guest g, Map<String, dynamic> m) {
     if (m['t'] == 'hello') {
-      guestName = (m['name'] ?? 'Guest').toString();
-      guestAvatar = Avatar.fromJson(m['avatar']);
-      guest?.send({
-        't': 'welcome',
-        'name': Settings.I.name,
-        'avatar': Settings.I.avatar.toJson(),
-        'bo': bo,
-      });
+      g.name = (m['name'] ?? 'Guest').toString();
+      g.avatar = Avatar.fromJson(m['avatar']);
+      g.hello = true;
+      g.s.send({'t': 'welcome', 'id': g.id, 'bo': bo});
+      _broadcastRoster();
       if (mounted) setState(() {});
     }
   }
 
-  void _guestLeft() {
-    guest = null;
-    guestName = '';
+  void _left(_Guest g) {
+    gs.remove(g);
+    _broadcastRoster();
     if (mounted) setState(() {});
   }
 
   void _setBo(int v) {
     setState(() => bo = v);
-    guest?.send({'t': 'cfg', 'bo': bo});
+    for (final g in gs) {
+      if (g.hello) g.s.send({'t': 'cfg', 'bo': bo});
+    }
   }
 
+  List<_Guest> get _ready => gs.where((g) => g.hello && !g.s.closed).toList();
+
   void _start() {
-    final g = guest;
-    if (g == null || g.closed) return;
+    final ok = _ready;
+    if (ok.isEmpty) return;
     started = true;
-    g.send({'t': 'start', 'bo': bo});
+    final roster = _rosterJson();
+    final players = [for (final j in roster) PlayerInfo.fromJson(j)];
+    final links = <int, NetSession>{for (final g in ok) g.id: g.s};
+    for (final g in gs) {
+      if (!ok.contains(g)) g.s.close();
+    }
+    for (final g in ok) {
+      g.s.send({'t': 'start', 'bo': bo, 'players': roster});
+    }
     server.stopListening();
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
         builder: (_) => GameScreen(
           match: MatchController(
-            net: g,
             isHost: true,
+            myId: 0,
             bo: bo,
-            myName: Settings.I.name,
-            myAvatar: Settings.I.avatar,
-            oppName: guestName.isEmpty ? 'Guest' : guestName,
-            oppAvatar: guestAvatar,
+            links: links,
+            players: players,
           ),
         ),
       ),
@@ -146,13 +179,32 @@ class _HostLobbyState extends State<HostLobby> {
     super.dispose();
   }
 
+  Widget _playerTile(String name, Avatar av, String tag) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A1D4A),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          AvatarView(avatar: av, width: 40, bust: true),
+          const SizedBox(width: 10),
+          Expanded(child: Text(name, style: const TextStyle(fontSize: 17))),
+          Text(tag, style: const TextStyle(color: Colors.white54)),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final connected = guest != null && !(guest!.closed);
+    final rd = _ready;
     return Scaffold(
       appBar: AppBar(title: const Text('Room'), backgroundColor: Colors.transparent),
       body: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
         child: error != null
             ? Center(child: Text(error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18)))
             : !ready
@@ -160,65 +212,46 @@ class _HostLobbyState extends State<HostLobby> {
                 : Column(
                     children: [
                       const Text('ROOM CODE', style: TextStyle(color: Colors.white60, letterSpacing: 3)),
-                      const SizedBox(height: 6),
                       SelectableText(
                         server.code,
                         style: const TextStyle(
-                            fontSize: 52, fontWeight: FontWeight.w900, letterSpacing: 6, color: Color(0xFFFFC107)),
+                            fontSize: 48, fontWeight: FontWeight.w900, letterSpacing: 6, color: Color(0xFFFFC107)),
                       ),
                       Text('(${server.ip})', style: const TextStyle(color: Colors.white38)),
-                      const SizedBox(height: 18),
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1A1D4A),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Row(
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text('Players ${rd.length + 1}/10',
+                            style: const TextStyle(color: Colors.white70)),
+                      ),
+                      const SizedBox(height: 6),
+                      Expanded(
+                        child: ListView(
                           children: [
-                            AvatarView(avatar: Settings.I.avatar, width: 52, bust: true),
-                            const SizedBox(width: 10),
-                            Expanded(child: Text(Settings.I.name, style: const TextStyle(fontSize: 18))),
-                            const Text('HOST', style: TextStyle(color: Colors.white54)),
+                            _playerTile(Settings.I.name, Settings.I.avatar, 'HOST'),
+                            for (final g in rd) _playerTile(g.name, g.avatar, 'READY'),
+                            if (rd.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Row(
+                                  children: [
+                                    SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                                    SizedBox(width: 12),
+                                    Text('Waiting for players...'),
+                                  ],
+                                ),
+                              ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1A1D4A),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: connected
-                            ? Row(
-                                children: [
-                                  AvatarView(avatar: guestAvatar, width: 52, bust: true),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(guestName.isEmpty ? 'Connecting...' : guestName,
-                                        style: const TextStyle(fontSize: 18)),
-                                  ),
-                                  const Icon(Icons.check_circle, color: Color(0xFF4CD964)),
-                                ],
-                              )
-                            : const Row(
-                                children: [
-                                  SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
-                                  SizedBox(width: 12),
-                                  Text('Waiting for Player 2...', style: TextStyle(fontSize: 16)),
-                                ],
-                              ),
-                      ),
-                      const SizedBox(height: 20),
                       const Align(
                         alignment: Alignment.centerLeft,
                         child: Text('Match length', style: TextStyle(color: Colors.white70)),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
                       Wrap(
                         spacing: 8,
-                        runSpacing: 8,
+                        runSpacing: 4,
                         children: [
                           for (final v in const [3, 5, 7, 9, 11, 13])
                             ChoiceChip(
@@ -228,12 +261,12 @@ class _HostLobbyState extends State<HostLobby> {
                             ),
                         ],
                       ),
-                      const Spacer(),
+                      const SizedBox(height: 10),
                       SizedBox(
                         width: double.infinity,
-                        height: 56,
+                        height: 54,
                         child: FilledButton(
-                          onPressed: connected && guestName.isNotEmpty ? _start : null,
+                          onPressed: rd.isNotEmpty ? _start : null,
                           child: const Text('Start Match', style: TextStyle(fontSize: 20)),
                         ),
                       ),
@@ -254,8 +287,8 @@ class _JoinScreenState extends State<JoinScreen> {
   final DiscoveryListener disc = DiscoveryListener();
   final TextEditingController codeCtl = TextEditingController();
   NetSession? session;
-  String hostName = '';
-  Avatar hostAvatar = Avatar();
+  int myId = -1;
+  List<PlayerInfo> roster = [];
   int bo = 3;
   String? status;
   bool connecting = false;
@@ -284,7 +317,8 @@ class _JoinScreenState extends State<JoinScreen> {
         if (mounted) {
           setState(() {
             status = 'Host disconnected.';
-            hostName = '';
+            roster = [];
+            myId = -1;
           });
         }
       };
@@ -300,12 +334,20 @@ class _JoinScreenState extends State<JoinScreen> {
     if (mounted) setState(() => connecting = false);
   }
 
+  List<PlayerInfo> _parse(dynamic l) {
+    if (l is! List) return [];
+    return [for (final j in l) PlayerInfo.fromJson(j)];
+  }
+
   void _onMsg(Map<String, dynamic> m) {
     switch (m['t']) {
       case 'welcome':
-        hostName = (m['name'] ?? 'Host').toString();
-        hostAvatar = Avatar.fromJson(m['avatar']);
-        bo = (m['bo'] is int) ? m['bo'] as int : bo;
+        if (m['id'] is int) myId = m['id'] as int;
+        if (m['bo'] is int) bo = m['bo'] as int;
+        if (mounted) setState(() {});
+        break;
+      case 'roster':
+        roster = _parse(m['players']);
         if (mounted) setState(() {});
         break;
       case 'cfg':
@@ -314,21 +356,20 @@ class _JoinScreenState extends State<JoinScreen> {
         break;
       case 'start':
         if (m['bo'] is int) bo = m['bo'] as int;
+        final players = _parse(m['players']);
         final s = session;
-        if (s == null || !mounted) return;
+        if (s == null || !mounted || players.isEmpty || myId < 0) return;
         started = true;
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(
             builder: (_) => GameScreen(
               match: MatchController(
-                net: s,
                 isHost: false,
+                myId: myId,
                 bo: bo,
-                myName: Settings.I.name,
-                myAvatar: Settings.I.avatar,
-                oppName: hostName.isEmpty ? 'Host' : hostName,
-                oppAvatar: hostAvatar,
+                links: {0: s},
+                players: players,
               ),
             ),
           ),
@@ -356,24 +397,53 @@ class _JoinScreenState extends State<JoinScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final inRoom = session != null && hostName.isNotEmpty;
+    final inRoom = session != null && roster.isNotEmpty;
     return Scaffold(
       appBar: AppBar(title: const Text('Join Room'), backgroundColor: Colors.transparent),
       body: Padding(
         padding: const EdgeInsets.all(20),
         child: inRoom
             ? Column(
-                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  AvatarView(avatar: hostAvatar, width: 110, bust: true),
-                  const SizedBox(height: 12),
-                  Text(hostName, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 6),
-                  Text('Best of $bo', style: const TextStyle(fontSize: 18, color: Color(0xFFFFC107))),
-                  const SizedBox(height: 24),
-                  const CircularProgressIndicator(),
-                  const SizedBox(height: 12),
-                  const Text('Waiting for host to start...'),
+                  Text('Best of $bo',
+                      style: const TextStyle(fontSize: 22, color: Color(0xFFFFC107), fontWeight: FontWeight.bold)),
+                  Text('Players ${roster.length}/10', style: const TextStyle(color: Colors.white70)),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        for (final p in roster)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1A1D4A),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                  color: p.id == myId ? const Color(0xFF4CD964) : Colors.transparent),
+                            ),
+                            child: Row(
+                              children: [
+                                AvatarView(avatar: p.avatar, width: 40, bust: true),
+                                const SizedBox(width: 10),
+                                Expanded(child: Text(p.name, style: const TextStyle(fontSize: 17))),
+                                Text(p.id == 0 ? 'HOST' : (p.id == myId ? 'YOU' : ''),
+                                    style: const TextStyle(color: Colors.white54)),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                      SizedBox(width: 10),
+                      Text('Waiting for host to start...'),
+                    ],
+                  ),
                 ],
               )
             : Column(

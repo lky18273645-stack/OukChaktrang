@@ -104,8 +104,11 @@ class _MainMenuState extends State<MainMenu> {
               _btn('Start Game (Solo)', Icons.play_arrow_rounded, () {
                 _go(GameScreen(
                   match: MatchController(
-                    myName: Settings.I.name,
-                    myAvatar: Settings.I.avatar,
+                    isHost: true,
+                    myId: 0,
+                    bo: 1,
+                    links: {},
+                    players: [PlayerInfo(0, Settings.I.name, Settings.I.avatar)],
                   ),
                 ));
               }),

@@ -6,7 +6,8 @@ class AvatarPainter extends CustomPainter {
   final Avatar a;
   final bool bust;
   final bool trophy;
-  AvatarPainter(this.a, {this.bust = false, this.trophy = false});
+  final int medal; // 0 none, 1 gold, 2 silver, 3 bronze
+  AvatarPainter(this.a, {this.bust = false, this.trophy = false, this.medal = 0});
 
   static const Color _gold = Color(0xFFFFC107);
   static const Color _hair = Color(0xFF2B1B10);
@@ -77,6 +78,21 @@ class AvatarPainter extends CustomPainter {
       canvas.drawPath(p, _stroke(_gold, 3.2));
       canvas.drawCircle(const Offset(50, 72), 4.5, _fill(_gold));
       canvas.drawCircle(const Offset(50, 72), 2, _fill(const Color(0xFFFFE082)));
+    }
+
+    // medal
+    if (medal > 0) {
+      final mc = medal == 1
+          ? _gold
+          : (medal == 2 ? const Color(0xFFC9CED6) : const Color(0xFFCD7F32));
+      final rib = Path()
+        ..moveTo(40, 58)
+        ..lineTo(50, 80)
+        ..lineTo(60, 58);
+      canvas.drawPath(rib, _stroke(const Color(0xFFE53935), 4));
+      canvas.drawCircle(const Offset(50, 88), 9, _fill(mc));
+      canvas.drawCircle(const Offset(50, 88), 6, _stroke(const Color(0x55000000), 1.4));
+      canvas.drawCircle(const Offset(47, 85), 2, _fill(const Color(0x77FFFFFF)));
     }
 
     // head
@@ -229,12 +245,14 @@ class AvatarView extends StatelessWidget {
   final double width;
   final bool bust;
   final bool trophy;
+  final int medal;
   const AvatarView({
     super.key,
     required this.avatar,
     this.width = 100,
     this.bust = false,
     this.trophy = false,
+    this.medal = 0,
   });
 
   @override
@@ -243,7 +261,7 @@ class AvatarView extends StatelessWidget {
     return SizedBox(
       width: width,
       height: h,
-      child: CustomPaint(painter: AvatarPainter(avatar, bust: bust, trophy: trophy)),
+      child: CustomPaint(painter: AvatarPainter(avatar, bust: bust, trophy: trophy, medal: medal)),
     );
   }
 }
